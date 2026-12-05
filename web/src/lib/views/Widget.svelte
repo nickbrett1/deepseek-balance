@@ -24,14 +24,42 @@
   let data = $state(null);
   let error = $state("");
 
+  /**
+   * Refresh the card in place.
+   *
+   * The backend polls DeepSeek every few minutes, so a card that only fetched
+   * once showed one snapshot until the whole iframe was reloaded -- and letting
+   * the *parent* reload it is what produced the flashing: Homepage's iframe
+   * widget re-mounts the frame on a timer, and a long-lived dashboard tab
+   * accumulates those timers until the frame reloads in a storm, always
+   * showing the same stale snapshot. Polling here means a reload is never the
+   * way to get fresh numbers.
+   */
+  const REFRESH_MS = 60_000;
+
   onMount(() => {
     const controller = new AbortController();
-    getJson(widgetPath(), { signal: controller.signal })
-      .then((body) => (data = body))
-      .catch((failure) => {
+    let stopped = false;
+
+    const load = async () => {
+      try {
+        const body = await getJson(widgetPath(), { signal: controller.signal });
+        if (stopped) return;
+        data = body;
+        error = "";
+      } catch (failure) {
         if (failure.name !== "AbortError") error = failure.message;
-      });
-    return () => controller.abort();
+      }
+    };
+
+    load();
+    const timer = setInterval(load, REFRESH_MS);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      controller.abort();
+    };
   });
 
   /**
@@ -44,9 +72,15 @@
    */
   onMount(() => {
     if (window.parent === window) return;
+    let lastHeight = -1;
     const report = () => {
       const height = Math.ceil(document.body ? document.body.offsetHeight : 0);
-      if (height > 0) {
+      // Only post a *change*. Posting the same height every tick made the
+      // parent reassign the iframe height on a timer, which reads as a flash
+      // even when the card has not moved. The data still arrives after load,
+      // so the poll stays -- it is the identical posts that stop.
+      if (height > 0 && height !== lastHeight) {
+        lastHeight = height;
         window.parent.postMessage(
           { type: "homepage-iframe-resize", height },
           "*",
@@ -55,7 +89,6 @@
     };
     if (document.readyState === "complete") report();
     else window.addEventListener("load", report);
-    // The data arrives after load, so one report would always be too short.
     const timer = setInterval(report, 1500);
     return () => {
       clearInterval(timer);

@@ -85,7 +85,7 @@ test.describe("the homepage widget", () => {
     await expect(page.locator(".figure")).toHaveCount(0);
   });
 
-  test("reports its content height, not the height of the iframe it was given", async ({
+  test("reports its content height, and only when it changes", async ({
     page,
   }) => {
     await mock(page);
@@ -98,11 +98,12 @@ test.describe("the homepage widget", () => {
       `<iframe src="${ORIGIN}/" style="width:380px;height:${VIEWPORT}px;border:0"></iframe>`,
     );
 
-    // Let the card paint before taking the two polls: the reporter's interval
-    // starts at mount, and a report taken mid-load is legitimately short.
     const card = page.frameLocator("iframe");
     await expect(card.locator(".figure")).toBeVisible();
 
+    // Collect for a few seconds after the data has painted. A reporter that
+    // re-posts the same height every 1.5s would fire ~3 times here; the
+    // change-only reporter goes quiet once the card has settled.
     const heights = await page.evaluate(
       () =>
         new Promise((resolve) => {
@@ -110,22 +111,19 @@ test.describe("the homepage widget", () => {
           const onMessage = (event) => {
             if (event.data?.type !== "homepage-iframe-resize") return;
             seen.push(event.data.height);
-            if (seen.length === 2) {
-              window.removeEventListener("message", onMessage);
-              resolve(seen);
-            }
           };
           window.addEventListener("message", onMessage);
-          setTimeout(() => resolve(seen), 7000);
+          setTimeout(() => {
+            window.removeEventListener("message", onMessage);
+            resolve(seen);
+          }, 4000);
         }),
     );
 
-    expect(heights).toHaveLength(2);
-    // Content height, so strictly shorter than the 900px frame it was given.
-    expect(heights[0]).toBeLessThan(VIEWPORT);
-    expect(heights[1]).toBeLessThan(VIEWPORT);
-    // And the second poll must not ask for more: that is the feedback loop.
-    expect(heights[1]).toBeLessThanOrEqual(heights[0]);
+    // Content height, never the 900px frame it was given: that is the
+    // feedback loop.
+    for (const height of heights) expect(height).toBeLessThan(VIEWPORT);
+    expect(heights.length).toBeLessThanOrEqual(2);
   });
 
   test("drops the house footer when embedded, because the parent owns the chrome", async ({

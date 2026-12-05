@@ -390,10 +390,20 @@ cd web && npm run e2e        # 15 tests against `vite preview`, no Python needed
 ### One contract worth naming
 
 `/` is iframed by the Homepage dashboard, so the widget measures `<body>` and
-posts `homepage-iframe-resize` on load and every 1.5s. Measure
-`documentElement` instead and the card grows a little on every tick: once the
-parent stretches the iframe, `scrollHeight` starts reporting the iframe's own
-height rather than the content's.
+posts `homepage-iframe-resize` when that height changes (polled every 1.5s, but
+silent on an unchanged height). Measure `documentElement` instead and the card
+grows a little on every tick: once the parent stretches the iframe,
+`scrollHeight` starts reporting the iframe's own height rather than the
+content's. Re-posting an unchanged height has the same effect on the parent --
+it reassigns the frame height on a timer, which reads as a flicker.
+
+The card also **polls `/ui/widget.json` every 60s** and re-renders in place. It
+must not depend on the parent reloading the iframe to show new numbers:
+Homepage's `iframe` widget re-mounts the frame on its `refreshInterval`, and
+that component leaks a new interval on every tick, so a long-lived dashboard
+tab accumulates re-mounts until the frame reloads in a storm -- always showing
+the same snapshot. Leave `refreshInterval` off the DeepSeek widget; the card
+refreshes itself.
 
 ## Deployment
 
