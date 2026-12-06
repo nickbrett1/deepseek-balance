@@ -11,7 +11,7 @@ steps:
   - label: ":hammer: Build and test (python)"
     key: build
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     plugins:
       - docker#v5.13.0:
           image: "python:3.13-slim"
@@ -28,7 +28,7 @@ steps:
   - label: ":svelte: Build and test (frontend)"
     key: web
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     plugins:
       - docker#v5.13.0:
           image: "mcr.microsoft.com/playwright:v1.65.0-noble"
@@ -79,7 +79,7 @@ steps:
       - build
     if: build.branch == "main"
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     env:
       IMAGE: ghcr.io/nickbrett1/deepseek-balance
       CACHE_REF: ghcr.io/nickbrett1/deepseek-balance:buildcache
