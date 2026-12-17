@@ -206,7 +206,7 @@ test.describe("the drill-in", () => {
     const strip = page.locator(".stat-strip").last();
     await expect(strip.locator(".stat-card")).toHaveCount(4);
     await expect(strip).toContainText("Tokens · last 7 days");
-    await expect(strip).toContainText("690 requests");
+    await expect(strip).toContainText("630 requests");
 
     // Seven local days, newest first, today marked as still in progress.
     const rows = page
@@ -374,12 +374,14 @@ test.describe("both screens", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mock(page);
     await open(page, "/history");
-    const columns = await page
-      .locator(".stat-strip")
-      .evaluate(
+    const strips = page.locator(".stat-strip");
+    await expect(strips).toHaveCount(2);
+    const columns = await strips.evaluateAll((els) =>
+      els.map(
         (el) => getComputedStyle(el).gridTemplateColumns.split(" ").length,
-      );
-    expect(columns).toBe(1);
+      ),
+    );
+    expect(columns).toEqual([1, 1]);
     // A record wraps instead of pushing the table past the viewport.
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
