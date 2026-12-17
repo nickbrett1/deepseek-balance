@@ -98,6 +98,18 @@ export function percent(part, whole) {
   return Math.round(((part || 0) / whole) * 100) + "%";
 }
 
+/** A frontend build timestamp as `2026-12-17 01:05 UTC`. */
+export function buildStamp(iso) {
+  if (!iso) return "unknown";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "unknown";
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ` +
+    `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())} UTC`
+  );
+}
+
 /** `Nov 14 15:30` in the reader's locale, from an ISO timestamp. */
 export function whenCell(iso) {
   if (!iso) return "—";

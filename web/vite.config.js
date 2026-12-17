@@ -10,6 +10,11 @@ const API_ORIGIN = "http://127.0.0.1:3000";
 
 export default defineConfig({
   plugins: [svelte(), tailwindcss()],
+  // The frontend build timestamp, shown at the bottom of the page so a deployed
+  // instance can be told apart from a stale one at a glance.
+  define: {
+    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+  },
   resolve: {
     alias: {
       // `shadcn-svelte` resolves `aliases.components` through this, so a block's

@@ -18,6 +18,7 @@
     axisDuration,
     axisNumber,
     axisTokens,
+    buildStamp,
     dayLabel,
     duration,
     integer,
@@ -642,6 +643,7 @@
       </div>
     {/if}
   {/if}
+  <p class="hint buildline">Built {buildStamp(__BUILD_TIME__)}</p>
 </AppShell>
 
 <style>
@@ -702,6 +704,12 @@
   /* The diagnosis cell is the one cell in the table that is prose, so it opts
      out of the block's one-line truncation — including its inner <div>, which
      the block's global rule would otherwise clamp. */
+  .buildline {
+    text-align: center;
+    margin: 20px 0 8px;
+    font-size: 11px;
+  }
+
   .diag :global(div) {
     white-space: normal;
     overflow: visible;

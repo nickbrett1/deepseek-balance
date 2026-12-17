@@ -22,6 +22,7 @@ export default [
         ...globals.browser,
         ...globals.node,
         ...globals.es2022,
+        __BUILD_TIME__: "readonly",
       },
     },
   },

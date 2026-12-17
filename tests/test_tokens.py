@@ -8,10 +8,13 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from deepseek_balance import tokens
 from deepseek_balance.app import app
 from deepseek_balance.db import BalanceDB
-from deepseek_balance.tokens import TokenUsageService, aggregate_hourly, daily_token_usage
+from deepseek_balance.tokens import (
+    TokenUsageService,
+    aggregate_hourly,
+    daily_token_usage,
+)
 
 
 def _span(*, start, input=1000, output=200, cached=0, cost=0.1):
