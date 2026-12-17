@@ -398,11 +398,11 @@
 
   const tokenColumns = [
     { label: "day", width: "minmax(5rem, 1fr)" },
-    { label: "req", align: "end", width: "4.5rem" },
-    { label: "input", align: "end" },
-    { label: "cache", align: "end" },
-    { label: "output", align: "end" },
-    { label: "total", align: "end" },
+    { label: "requests", align: "end", width: "5rem" },
+    { label: "uncached in", align: "end", width: "6.5rem" },
+    { label: "cache read", align: "end", width: "6.5rem" },
+    { label: "output", align: "end", width: "5.5rem" },
+    { label: "total", align: "end", width: "6rem" },
   ];
 
   const tokenNote = $derived.by(() => {
@@ -557,26 +557,40 @@
         emptyMessage="No token usage in the last week."
       >
         {#snippet row(item)}
-          <span class="when"
+          <span class="when tokday"
             >{item.date}{#if item.partial}<span class="hint">
                 · so far</span
               >{/if}</span
           >
-          <span class="num">{integer(item.requests)}</span>
+          <span class="num"
+            ><span class="cell-label">requests</span>{integer(
+              item.requests,
+            )}</span
+          >
           <span class="num" title={integer(item.uncached)}
-            >{tokenCount(item.uncached)}</span
+            ><span class="cell-label">uncached in</span>{tokenCount(
+              item.uncached,
+            )}</span
           >
           <span class="num" title={integer(item.cache)}
-            >{tokenCount(item.cache)}</span
+            ><span class="cell-label">cache read</span>{tokenCount(
+              item.cache,
+            )}</span
           >
           <span class="num" title={integer(item.output)}
-            >{tokenCount(item.output)}</span
+            ><span class="cell-label">output</span>{tokenCount(
+              item.output,
+            )}</span
           >
           <span class="num" title={integer(item.total)}
-            >{tokenCount(item.total)}</span
+            ><span class="cell-label">total</span>{tokenCount(item.total)}</span
           >
         {/snippet}
       </DataTable>
+      <p class="hint note">
+        Total = uncached input + cache read + output. Prompt tokens served from
+        the prompt cache are counted under cache read, not input.
+      </p>
     {/if}
 
     <div class="section-head">
@@ -704,6 +718,24 @@
   /* The diagnosis cell is the one cell in the table that is prose, so it opts
      out of the block's one-line truncation — including its inner <div>, which
      the block's global rule would otherwise clamp. */
+  /* DataTable drops its header row under 600px; the per-cell label replaces it
+     so a wrapped phone row still says which number is which. */
+  .cell-label {
+    display: none;
+  }
+
+  @media (max-width: 600px) {
+    .cell-label {
+      display: inline;
+      margin-right: 4px;
+      color: var(--ink-muted);
+    }
+
+    .tokday {
+      flex-basis: 100%;
+    }
+  }
+
   .buildline {
     text-align: center;
     margin: 20px 0 8px;
