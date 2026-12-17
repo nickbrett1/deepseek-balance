@@ -29,7 +29,10 @@ DEFAULT_PROJECT = "default"
 # turns a merely-slow Phoenix into a permanent "fetch failed: timed out".
 DEFAULT_TIMEOUT_SECONDS = 60.0
 SPANS_PATH = "/v1/projects/{project}/spans"
-PAGE_SIZE = 200
+# Phoenix's maximum page size (larger requests are rejected with 422). A page
+# costs ~4s regardless of size, so 200 made a 10k-span day 50 round trips
+# (~3 min) instead of 10 (~40s).
+PAGE_SIZE = 1000
 
 
 def attr(span: dict, path: str) -> Any:
