@@ -39,6 +39,27 @@ export function duration(minutes) {
   return (hours ? hours + "h " : "") + (total % 60) + "m";
 }
 
+function scaled(value, unit) {
+  const digits = value >= 100 ? 0 : 1;
+  const text = value.toFixed(digits);
+  return (text.endsWith(".0") ? text.slice(0, -2) : text) + unit;
+}
+
+/** Token counts compactly: `1.2M`, `345k`, `912`. */
+export function tokenCount(value) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const number = Number(value);
+  if (number >= 1e9) return scaled(number / 1e9, "B");
+  if (number >= 1e6) return scaled(number / 1e6, "M");
+  if (number >= 1e3) return scaled(number / 1e3, "k");
+  return String(Math.round(number));
+}
+
+/** Y-axis label for a token count: the same compact units. */
+export function axisTokens(value) {
+  return tokenCount(value);
+}
+
 export function integer(value) {
   if (value == null || Number.isNaN(Number(value))) return "—";
   return Number(value).toLocaleString();

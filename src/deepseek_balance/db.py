@@ -107,6 +107,33 @@ CREATE TABLE IF NOT EXISTS interval_diagnostics (
   prefix_tokens REAL,             -- modal prompt-cache size (cache_prefix_unstable)
   peak_prompt_tokens REAL         -- largest prompt seen in the conversation
 );
+
+-- Hourly LLM token usage (UTC hour buckets), synced from Phoenix spans so the
+-- UI can show the last week without querying Phoenix on every page load. Kept
+-- at hour granularity so any viewer timezone can re-bucket it to local days.
+CREATE TABLE IF NOT EXISTS token_usage_hourly (
+  hour_utc TEXT PRIMARY KEY,      -- ISO8601 UTC, truncated to the hour
+  requests INTEGER NOT NULL DEFAULT 0,
+  input_tokens REAL NOT NULL DEFAULT 0,
+  cache_read_tokens REAL NOT NULL DEFAULT 0,
+  uncached_input_tokens REAL NOT NULL DEFAULT 0,
+  output_tokens REAL NOT NULL DEFAULT 0,
+  total_tokens REAL NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0,   -- sum of litellm.cost.total where reported
+  costed_requests INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT
+);
+
+-- Single-row sync state for token usage (last success + last failure).
+CREATE TABLE IF NOT EXISTS token_sync (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  synced_at TEXT,
+  window_start TEXT,
+  window_end TEXT,
+  span_count INTEGER,
+  last_attempt_at TEXT,
+  last_error TEXT
+);
 """
 
 
@@ -759,6 +786,141 @@ class BalanceDB:
             self._conn.commit()
 
     # --- generic ----------------------------------------------------------------
+
+    # --- token usage (Phoenix-synced hourly buckets) -------------------------
+
+    def replace_token_usage(
+        self, since_iso: str, rows: list[dict], updated_at: str
+    ) -> None:
+        """Replace hourly token buckets from ``since_iso`` onwards.
+
+        A sync re-reads the whole trailing window from Phoenix, so the window
+        is rebuilt from scratch (delete + insert) rather than merged: a bucket
+        whose spans were corrected or expired upstream must not keep stale
+        counts. Rows older than the window are dropped too, which bounds the
+        table to the sync window.
+        """
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM token_usage_hourly WHERE hour_utc >= ?", (since_iso,)
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO token_usage_hourly (
+                  hour_utc, requests, input_tokens, cache_read_tokens,
+                  uncached_input_tokens, output_tokens, total_tokens,
+                  cost, costed_requests, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(hour_utc) DO UPDATE SET
+                  requests=excluded.requests,
+                  input_tokens=excluded.input_tokens,
+                  cache_read_tokens=excluded.cache_read_tokens,
+                  uncached_input_tokens=excluded.uncached_input_tokens,
+                  output_tokens=excluded.output_tokens,
+                  total_tokens=excluded.total_tokens,
+                  cost=excluded.cost,
+                  costed_requests=excluded.costed_requests,
+                  updated_at=excluded.updated_at
+                """,
+                [
+                    (
+                        r["hour_utc"],
+                        int(r.get("requests", 0)),
+                        float(r.get("input_tokens", 0.0)),
+                        float(r.get("cache_read_tokens", 0.0)),
+                        float(r.get("uncached_input_tokens", 0.0)),
+                        float(r.get("output_tokens", 0.0)),
+                        float(r.get("total_tokens", 0.0)),
+                        float(r.get("cost", 0.0)),
+                        int(r.get("costed_requests", 0)),
+                        updated_at,
+                    )
+                    for r in rows
+                ],
+            )
+            self._conn.commit()
+
+    def token_usage_hourly(
+        self, since_iso: str, before_iso: str | None = None
+    ) -> list[dict]:
+        """Hourly token buckets with ``since_iso <= hour_utc < before_iso``."""
+        sql = "SELECT * FROM token_usage_hourly WHERE hour_utc >= ?"
+        params: list[str] = [since_iso]
+        if before_iso is not None:
+            sql += " AND hour_utc < ?"
+            params.append(before_iso)
+        sql += " ORDER BY hour_utc ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_token_sync(
+        self,
+        *,
+        attempted_at: str,
+        synced_at: str | None = None,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        span_count: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record a token sync attempt (success updates ``synced_at``; failure
+        keeps the previous successful sync and stores only the error)."""
+        with self._lock:
+            prev = self._conn.execute(
+                "SELECT * FROM token_sync WHERE id = 1"
+            ).fetchone()
+            if synced_at is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO token_sync (
+                      id, synced_at, window_start, window_end, span_count,
+                      last_attempt_at, last_error
+                    ) VALUES (1, ?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(id) DO UPDATE SET
+                      synced_at=excluded.synced_at,
+                      window_start=excluded.window_start,
+                      window_end=excluded.window_end,
+                      span_count=excluded.span_count,
+                      last_attempt_at=excluded.last_attempt_at,
+                      last_error=NULL
+                    """,
+                    (
+                        synced_at,
+                        window_start,
+                        window_end,
+                        span_count,
+                        attempted_at,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO token_sync (
+                      id, synced_at, window_start, window_end, span_count,
+                      last_attempt_at, last_error
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      last_attempt_at=excluded.last_attempt_at,
+                      last_error=excluded.last_error
+                    """,
+                    (
+                        prev["synced_at"] if prev else None,
+                        prev["window_start"] if prev else None,
+                        prev["window_end"] if prev else None,
+                        prev["span_count"] if prev else None,
+                        attempted_at,
+                        error,
+                    ),
+                )
+            self._conn.commit()
+
+    def token_sync(self) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM token_sync WHERE id = 1"
+            ).fetchone()
+        return dict(row) if row else None
 
     def earliest_ts(self) -> str | None:
         """Timestamp of the earliest snapshot that carries a balance."""

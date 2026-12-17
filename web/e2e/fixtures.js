@@ -95,6 +95,63 @@ export function history({ days: range = 14, available = 14 } = {}) {
   };
 }
 
+const tokenDays = [
+  ["2026-11-08", 120, 900_000, 600_000, 300_000, 80_000],
+  ["2026-11-09", 90, 700_000, 500_000, 200_000, 60_000],
+  ["2026-11-10", 140, 1_100_000, 800_000, 300_000, 95_000],
+  ["2026-11-11", 0, 0, 0, 0, 0],
+  ["2026-11-12", 110, 800_000, 550_000, 250_000, 75_000],
+  ["2026-11-13", 130, 950_000, 700_000, 250_000, 85_000],
+  ["2026-11-14", 40, 300_000, 200_000, 100_000, 25_000],
+];
+
+const tokenSeries = tokenDays.map(
+  ([date, requests, input, cache, uncached, output], index) => ({
+    date,
+    complete: index < tokenDays.length - 1,
+    requests,
+    input_tokens: input,
+    cache_read_tokens: cache,
+    uncached_input_tokens: uncached,
+    output_tokens: output,
+    total_tokens: input ? input + output : 0,
+    cost: requests ? requests / 1000 : 0,
+    cache_hit_ratio: input ? cache / input : null,
+  }),
+);
+
+const tokenSum = (field) =>
+  tokenSeries.reduce((sum, day) => sum + day[field], 0);
+
+/** `/ui/tokens.json`: seven local days, the last one still in progress. */
+export const tokens = {
+  configured: true,
+  available: true,
+  synced_at: "2026-11-14T15:30:00+00:00",
+  last_attempt_at: "2026-11-14T15:30:00+00:00",
+  error: null,
+  now: "2026-11-14T15:30:00+00:00",
+  days: 7,
+  start_date: "2026-11-08",
+  end_date: "2026-11-14",
+  series: tokenSeries,
+  totals: {
+    requests: tokenSum("requests"),
+    input_tokens: tokenSum("input_tokens"),
+    cache_read_tokens: tokenSum("cache_read_tokens"),
+    uncached_input_tokens: tokenSum("uncached_input_tokens"),
+    output_tokens: tokenSum("output_tokens"),
+    total_tokens: tokenSum("total_tokens"),
+    cost: tokenSum("cost"),
+    cache_hit_ratio:
+      tokenSum("input_tokens") > 0
+        ? tokenSum("cache_read_tokens") / tokenSum("input_tokens")
+        : null,
+    complete_days: 6,
+    avg_tokens_per_complete_day: tokenSum("total_tokens") / 7,
+  },
+};
+
 /**
  * The analysis table: one row per verdict, because the point of the block is
  * that `investigate`, `actionable`, `fine`, `failed` and `analysing` read

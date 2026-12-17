@@ -6,6 +6,7 @@ import {
   analysis,
   analysisUnconfigured,
   history,
+  tokens,
   widget,
   widgetEmpty,
 } from "./fixtures.js";
@@ -21,7 +22,12 @@ import {
 
 async function mock(
   page,
-  { widget: card = widget, days = history(), table = analysis } = {},
+  {
+    widget: card = widget,
+    days = history(),
+    table = analysis,
+    tokens: tokenBody = tokens,
+  } = {},
 ) {
   await page.route("**/ui/**", (route) => {
     const url = route.request().url();
@@ -29,7 +35,9 @@ async function mock(
       ? card
       : url.includes("/ui/analysis.json")
         ? table
-        : days;
+        : url.includes("/ui/tokens.json")
+          ? tokenBody
+          : days;
     return route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -140,24 +148,25 @@ test.describe("the drill-in", () => {
     await mock(page);
     await open(page, "/history");
 
-    const cards = page.locator(".stat-card");
+    const cards = page.locator(".stat-strip").first().locator(".stat-card");
     await expect(cards).toHaveCount(6);
     await expect(cards.first()).toContainText("Spent today");
     await expect(cards.first()).toContainText("above normal");
     await expect(cards.last()).toContainText("Started the day at");
   });
 
-  test("draws three charts, with today as a dashed projection", async ({
+  test("draws the daily charts, with today as a dashed projection", async ({
     page,
   }) => {
     await mock(page);
     await open(page, "/history");
 
     const series = page.locator(".bar-series");
-    await expect(series).toHaveCount(3);
+    await expect(series).toHaveCount(4);
     await expect(series.nth(0)).toContainText("Spend per day");
     await expect(series.nth(1)).toContainText("Usage time per day");
     await expect(series.nth(2)).toContainText("Cost per hour");
+    await expect(series.nth(3)).toContainText("Tokens per day");
 
     // Fourteen complete days plus today's projection: the projection is
     // outline-only, because a part-spent day is a claim and not a measurement.
@@ -188,6 +197,30 @@ test.describe("the drill-in", () => {
     await expect(page.locator(".avgline")).toContainText("avg spend/day");
   });
 
+  test("shows token usage for the last week with a partial today", async ({
+    page,
+  }) => {
+    await mock(page);
+    await open(page, "/history");
+
+    const strip = page.locator(".stat-strip").last();
+    await expect(strip.locator(".stat-card")).toHaveCount(4);
+    await expect(strip).toContainText("Tokens · last 7 days");
+    await expect(strip).toContainText("690 requests");
+
+    // Seven local days, newest first, today marked as still in progress.
+    const rows = page
+      .locator(".data-table-wrap")
+      .filter({ hasText: "day" })
+      .locator(".tbl-row");
+    await expect(rows).toHaveCount(7);
+    await expect(rows.first()).toContainText("2026-11-14");
+    await expect(rows.first()).toContainText("so far");
+    // Exactly one hollow bar: today's partial total.
+    const chart = page.locator(".bar-series").nth(3);
+    await expect(chart.locator("rect.bar.projected")).toHaveCount(1);
+  });
+
   test("fetches the range again rather than filtering in the browser", async ({
     page,
   }) => {
@@ -208,6 +241,13 @@ test.describe("the drill-in", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify(analysis),
+      }),
+    );
+    await page.route("**/ui/tokens.json*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(tokens),
       }),
     );
     await open(page, "/history");
@@ -258,6 +298,13 @@ test.describe("the drill-in", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify(history()),
+      }),
+    );
+    await page.route("**/ui/tokens.json**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(tokens),
       }),
     );
     await open(page, "/history");

@@ -380,6 +380,27 @@ def balance_history(hours: int = 24) -> list[dict]:
 
 
 @server.tool()
+def token_usage(days: int = 7) -> dict:
+    """LLM token usage per local day for the last `days` days, synced from
+    Phoenix spans into the shared SQLite cache (hourly UTC buckets re-bucketed
+    into the server's local days). Includes request counts, input / cache-read
+    / uncached-input / output / total tokens, and traced cost. Today is
+    included and marked ``complete: false``; totals cover the whole window."""
+    from . import tokens as tokens_mod
+
+    days = max(1, min(90, int(days)))
+    db = get_db()
+    data = tokens_mod.daily_token_usage(db, _local_now(), days=days)
+    sync = db.token_sync()
+    return {
+        "timezone": _tz_name(),
+        "synced_at": sync.get("synced_at") if sync else None,
+        "error": sync.get("last_error") if sync else None,
+        **data,
+    }
+
+
+@server.tool()
 def redo_high_interval_analysis(confirm: bool = False) -> dict:
     """[DESTRUCTIVE] Wipe the recorded unusually-high spend-interval analysis
     and recompute it from the unchanged balance history.

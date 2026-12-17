@@ -334,6 +334,40 @@ For agent follow-up, the MCP server exposes `high_interval_diagnoses` (filter by
 returns each high interval with its reason, summary, reconciliation stats and
 per-model breakdown, plus the raw signals when `include_signals` is set.
 
+## Token usage — last week
+
+The balance tells you what a day *cost*; Phoenix spans tell you how many tokens
+bought it. When Phoenix is configured (`PHOENIX_BASE_URL`), a background job
+(`TOKEN_SYNC_INTERVAL`, default `30m`) fetches LLM spans for the trailing
+`TOKEN_USAGE_DAYS` (+1 day of timezone buffer) and stores hourly UTC totals in
+SQLite (`token_usage_hourly`). The `/history` page re-buckets those hours into
+the **viewer's local days** and shows the last 7 days: total / uncached-input /
+cache-read / output stat cards, a tokens-per-day bar chart (today hollow while
+in progress), and a per-day breakdown table.
+
+A failed Phoenix sync keeps the previously cached data and records the error
+(`token_sync.last_error`) — the screen shows stale numbers plus the reason
+instead of going blank. Machine endpoint: `GET /tokens/daily?days=7&now=...`
+(also exposed to agents as the `token_usage` MCP tool).
+
+## Installable web app icon
+
+`scripts/make-icons.py` (standard library only) generates the app mark — a
+balance gauge around a heartbeat pulse on the app's navy — and writes the
+installable-web-app assets into `web/public/`:
+
+| file | use |
+| --- | --- |
+| `apple-touch-icon.png` (180×180) | iOS "Add to Home Screen" / web-app icon |
+| `icon-192.png`, `icon-512.png` | PWA / Android |
+| `favicon.svg`, `favicon-32.png`, `favicon.ico` | browser tabs |
+| `manifest.webmanifest` | standalone launch (`/history`, dark chrome) |
+
+Vite copies them to the root of `web/dist`, and FastAPI serves the whitelisted
+root files alongside the bundle (`_ROOT_STATIC_TYPES` in `app.py`). Re-run the
+script after changing the design:
+`python3 scripts/make-icons.py`.
+
 ## The frontend, and why FastAPI is still here
 
 Both screens are a Svelte 5 app in `web/`, built by Vite into static files that
@@ -369,6 +403,7 @@ second calculation would be a second answer:
 | `GET /ui/widget.json?now=` | the card: one pacing verdict, four numbers, today's interval summary |
 | `GET /ui/history.json?days=&now=` | the drill-in: today's panel **and** the complete-day series in one fetch |
 | `GET /ui/analysis.json?status=&before=&limit=` | the diagnosis table, each row with its verdict and its `explained_pct` |
+| `GET /ui/tokens.json?days=7&now=` | token usage per local day, totals, and the Phoenix sync freshness/error |
 
 `now` is the viewer's local time with an offset. The container runs in UTC; the
 reader does not, and "today" is the reader's day.

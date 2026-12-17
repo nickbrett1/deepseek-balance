@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import analysis as analysis_mod
-from . import analytics
+from . import analytics, tokens
 from .db import BalanceDB
 from .phoenix import client_from_env, is_configured
 from .poller import BalancePoller, parse_interval
@@ -180,9 +180,32 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001 — never let a backfill failure kill startup
             logger.warning("initial analysis backfill failed: %s", exc)
 
+    # Token usage stats: synced from Phoenix spans into hourly SQLite buckets.
+    # Runs in APScheduler's thread pool (the job function is sync), so a slow
+    # Phoenix query never blocks the event loop; the first pass is immediate
+    # and the UI serves whatever is cached while it runs.
+    tokens_service: tokens.TokenUsageService | None = None
+    if is_configured():
+        tokens_service = tokens.TokenUsageService(
+            db,
+            client_from_env(),
+            days=_int_env("TOKEN_USAGE_DAYS", tokens.DEFAULT_USAGE_DAYS),
+        )
+        tokens_sync_seconds = parse_interval(_env("TOKEN_SYNC_INTERVAL", "30m"))
+        scheduler.add_job(
+            tokens_service.sync,
+            trigger=IntervalTrigger(seconds=tokens_sync_seconds),
+            id="deepseek-balance-tokens",
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(UTC),
+        )
+        logger.info("token usage sync started: every %ss", tokens_sync_seconds)
+
     app.state.db = db
     app.state.poller = poller
     app.state.analysis = analysis_service
+    app.state.tokens = tokens_service
 
     try:
         yield
@@ -652,3 +675,68 @@ def ui_analysis(
         "has_more": has_more,
         "next_before": next_before,
     }
+
+
+def _token_usage_payload(tz_now: datetime, days: int) -> dict:
+    """Shared by `/tokens/daily` (machine) and `/ui/tokens.json` (view-model)."""
+    data = tokens.daily_token_usage(app.state.db, tz_now, days=days)
+    sync = app.state.db.token_sync()
+    return {
+        "available": data["totals"]["requests"] > 0,
+        "synced_at": sync.get("synced_at") if sync else None,
+        "last_attempt_at": sync.get("last_attempt_at") if sync else None,
+        "error": sync.get("last_error") if sync else None,
+        "now": tz_now.isoformat(),
+        **data,
+    }
+
+
+@app.get("/tokens/daily")
+def tokens_daily(now: str | None = None, days: int = tokens.DEFAULT_USAGE_DAYS) -> dict:
+    """Token usage per local day for the last `days` days (machine endpoint).
+
+    Read from the hourly SQLite cache the background sync keeps filled from
+    Phoenix spans; `now` is the viewer's local time so day boundaries match
+    the reader. Today is included and marked `complete: false`.
+    """
+    return _token_usage_payload(_parse_now(now), max(1, min(90, int(days))))
+
+
+@app.get("/ui/tokens.json")
+def ui_tokens(now: str | None = None, days: int = tokens.DEFAULT_USAGE_DAYS) -> dict:
+    """Token usage for the last `days` local days, plus whether it is configured.
+
+    The view-model adds `configured` so the screen can tell "token stats are
+    switched off (no Phoenix)" apart from "Phoenix is on but nothing synced yet".
+    """
+    tz_now = _parse_now(now)
+    payload = _token_usage_payload(tz_now, max(1, min(90, int(days))))
+    payload["configured"] = getattr(app.state, "tokens", None) is not None or is_configured()
+    return payload
+
+
+# Root-level static files from the built frontend (icons, web manifest). They
+# sit next to index.html in `web/dist`; `/assets` is mounted separately. A
+# whitelist keeps this from becoming a second file server or shadowing the API
+# routes above (FastAPI matches routes in registration order, so this must stay
+# last).
+_ROOT_STATIC_TYPES = {
+    "apple-touch-icon.png": "image/png",
+    "favicon.ico": "image/x-icon",
+    "favicon.svg": "image/svg+xml",
+    "favicon-32.png": "image/png",
+    "icon-192.png": "image/png",
+    "icon-512.png": "image/png",
+    "manifest.webmanifest": "application/manifest+json",
+}
+
+
+@app.get("/{filename}", include_in_schema=False)
+def root_static(filename: str) -> FileResponse:
+    media_type = _ROOT_STATIC_TYPES.get(filename)
+    if media_type is None:
+        raise HTTPException(status_code=404)
+    path = WEB_DIST_DIR / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type=media_type)

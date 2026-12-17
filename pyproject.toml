@@ -28,7 +28,14 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.package-data]
 # The built frontend (web/dist) is copied next to this module by the image, so
 # the wheel carries the screens and the runtime needs nothing else.
-deepseek_balance = ["web/index.html", "web/assets/*"]
+deepseek_balance = [
+    "web/index.html",
+    "web/assets/*",
+    "web/*.png",
+    "web/*.ico",
+    "web/*.svg",
+    "web/*.webmanifest",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -13,10 +13,11 @@
   import StatStrip from "$lib/components/nb/StatStrip.svelte";
   import BarSeries from "$lib/components/nb/BarSeries.svelte";
   import DataTable from "$lib/components/nb/DataTable.svelte";
-  import { getJson, historyPath, localIso } from "$lib/api.js";
+  import { getJson, historyPath, localIso, tokensPath } from "$lib/api.js";
   import {
     axisDuration,
     axisNumber,
+    axisTokens,
     dayLabel,
     duration,
     integer,
@@ -25,6 +26,7 @@
     money,
     moneyShort,
     percent,
+    tokenCount,
     updatedLine,
     whenCell,
   } from "$lib/format.js";
@@ -53,6 +55,10 @@
   let before = $state(null);
   let loadingAnalysis = $state(false);
 
+  const TOKEN_DAYS = 7;
+  let tokenData = $state(null);
+  let tokenError = $state("");
+
   async function loadHistory(controller) {
     try {
       data = await getJson(historyPath({ days, now: localIso() }), {
@@ -61,6 +67,18 @@
       historyError = "";
     } catch (failure) {
       if (failure.name !== "AbortError") historyError = failure.message;
+    }
+  }
+
+  async function loadTokens(controller) {
+    try {
+      tokenData = await getJson(
+        tokensPath({ days: TOKEN_DAYS, now: localIso() }),
+        { signal: controller?.signal },
+      );
+      tokenError = "";
+    } catch (failure) {
+      if (failure.name !== "AbortError") tokenError = failure.message;
     }
   }
 
@@ -81,6 +99,7 @@
   onMount(() => {
     const controller = new AbortController();
     loadHistory(controller);
+    loadTokens(controller);
     loadAnalysis();
     return () => controller.abort();
   });
@@ -317,6 +336,83 @@
     return Math.min(wanted, availableDays);
   }
 
+  /** Token usage totals for the last 7 days, as the section's stat cards. */
+  const tokenTotals = $derived(tokenData?.totals ?? null);
+  const tokenStats = $derived.by(() => {
+    const totals = tokenTotals;
+    if (!totals) return [];
+    const share = (part) =>
+      totals.total_tokens > 0 ? percent(part, totals.total_tokens) : "—";
+    return [
+      {
+        label: `Tokens · last ${TOKEN_DAYS} days`,
+        value: tokenCount(totals.total_tokens),
+        sub: `${integer(totals.requests)} requests`,
+      },
+      {
+        label: "Input (uncached)",
+        value: tokenCount(totals.uncached_input_tokens),
+        sub: `${share(totals.uncached_input_tokens)} of total`,
+      },
+      {
+        label: "Cache read",
+        value: tokenCount(totals.cache_read_tokens),
+        sub:
+          totals.cache_hit_ratio == null
+            ? "no input tokens"
+            : `${percent(totals.cache_hit_ratio, 1)} hit rate`,
+      },
+      {
+        label: "Output",
+        value: tokenCount(totals.output_tokens),
+        sub: `${share(totals.output_tokens)} of total`,
+      },
+    ];
+  });
+
+  /** Tokens per local day; today so far is hollow like the other partial bars. */
+  const tokenChart = $derived.by(() => {
+    const series = tokenData?.series ?? [];
+    return series.map((day) => ({
+      label: dayLabel(day.date),
+      value: day.total_tokens,
+      display: tokenCount(day.total_tokens),
+      projected: !day.complete,
+    }));
+  });
+
+  const tokenRows = $derived.by(() => {
+    const series = [...(tokenData?.series ?? [])].reverse();
+    return series.map((day) => ({
+      id: day.date,
+      date: day.date,
+      partial: !day.complete,
+      requests: day.requests,
+      uncached: day.uncached_input_tokens,
+      cache: day.cache_read_tokens,
+      output: day.output_tokens,
+      total: day.total_tokens,
+    }));
+  });
+
+  const tokenColumns = [
+    { label: "day", width: "minmax(5rem, 1fr)" },
+    { label: "req", align: "end", width: "4.5rem" },
+    { label: "input", align: "end" },
+    { label: "cache", align: "end" },
+    { label: "output", align: "end" },
+    { label: "total", align: "end" },
+  ];
+
+  const tokenNote = $derived.by(() => {
+    if (!tokenData) return "";
+    const bits = [];
+    if (tokenData.synced_at)
+      bits.push(`synced ${updatedLine(tokenData.synced_at)}`);
+    if (tokenData.error) bits.push(`last sync failed: ${tokenData.error}`);
+    return bits.join(" · ");
+  });
+
   const analysisRows = $derived(analysis?.rows ?? []);
   const analysisEmpty = $derived.by(() => {
     if (!analysis) return "Loading…";
@@ -427,6 +523,60 @@
         />
       </div>
     {/each}
+
+    <div class="section-head">
+      <h2 class="section-title">Token usage — last {TOKEN_DAYS} days</h2>
+      {#if tokenNote}<span class="hint">{tokenNote}</span>{/if}
+    </div>
+
+    {#if tokenError}
+      <p class="error">Token usage failed to load: {tokenError}</p>
+    {:else if !tokenData}
+      <p class="hint">Loading…</p>
+    {:else if !tokenData.available}
+      <p class="hint">
+        {tokenData.configured
+          ? "No token usage synced from Phoenix yet."
+          : "Token usage needs Phoenix (set PHOENIX_BASE_URL)."}
+      </p>
+    {:else}
+      <StatStrip stats={tokenStats} />
+      <div class="card chart-card">
+        <BarSeries
+          title="Tokens per day"
+          unit="tokens"
+          note="From Phoenix LLM spans, in your local days. Today is hollow while still in progress."
+          bars={tokenChart}
+          axisFormat={axisTokens}
+        />
+      </div>
+      <DataTable
+        columns={tokenColumns}
+        items={tokenRows}
+        emptyMessage="No token usage in the last week."
+      >
+        {#snippet row(item)}
+          <span class="when"
+            >{item.date}{#if item.partial}<span class="hint">
+                · so far</span
+              >{/if}</span
+          >
+          <span class="num">{integer(item.requests)}</span>
+          <span class="num" title={integer(item.uncached)}
+            >{tokenCount(item.uncached)}</span
+          >
+          <span class="num" title={integer(item.cache)}
+            >{tokenCount(item.cache)}</span
+          >
+          <span class="num" title={integer(item.output)}
+            >{tokenCount(item.output)}</span
+          >
+          <span class="num" title={integer(item.total)}
+            >{tokenCount(item.total)}</span
+          >
+        {/snippet}
+      </DataTable>
+    {/if}
 
     <div class="section-head">
       <h2 class="section-title">Why were recent intervals unusually high?</h2>

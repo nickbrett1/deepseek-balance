@@ -64,3 +64,8 @@ export function historyPath({ days = 14, now = localIso() } = {}) {
 export function widgetPath({ now = localIso() } = {}) {
   return `/ui/widget.json?now=${encodeURIComponent(now)}`;
 }
+
+/** `/ui/tokens.json?days=7&now=…`, token usage in the viewer's local days. */
+export function tokensPath({ days = 7, now = localIso() } = {}) {
+  return `/ui/tokens.json?days=${days}&now=${encodeURIComponent(now)}`;
+}
