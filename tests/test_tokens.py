@@ -39,7 +39,16 @@ class _FakePhoenix:
         self.calls.append((start, end))
         if self.error:
             raise self.error
-        return self.spans
+        lo, hi = datetime.fromisoformat(start), datetime.fromisoformat(end)
+
+        def in_window(span):
+            stamp = span.get("start_time")
+            if not stamp:
+                return True
+            when = datetime.fromisoformat(stamp)
+            return lo <= when < hi
+
+        return [span for span in self.spans if in_window(span)]
 
 
 def _insert_hour(db: BalanceDB, hour_iso: str, **fields) -> None:
@@ -95,8 +104,11 @@ def test_sync_caches_buckets_and_replaces_the_window(tmp_path):
     assert report["ok"] is True
     assert report["spans"] == 2
     assert report["hours"] == 1
-    assert phoenix.calls[0][0] == "2026-12-09T12:00:00+00:00"  # 7 days + 1 buffer
-    assert phoenix.calls[0][1] == now.isoformat()
+    # Fetched in day-sized chunks (a multi-day Phoenix query is ~100x slower),
+    # covering 7 days + 1 buffer day up to `now`.
+    assert len(phoenix.calls) == 8
+    assert phoenix.calls[0] == ("2026-12-09T12:00:00+00:00", "2026-12-10T12:00:00+00:00")
+    assert phoenix.calls[-1][1] == now.isoformat()
 
     rows = db.token_usage_hourly("2000-01-01T00:00:00+00:00")
     assert len(rows) == 1

@@ -26,6 +26,11 @@ DEFAULT_USAGE_DAYS = 7
 # (e.g. UTC+12) has already started "today" while UTC is still on the previous
 # date, so the local week begins before UTC midnight of the window start.
 FETCH_BUFFER_DAYS = 1
+# Fetch the window in day-sized queries rather than one multi-day query.
+# Phoenix plans a multi-day spans query for tens of seconds per page (a week
+# takes ~30s/page, so the 20k cap is an hour of hammering), while a one-day
+# query answers in ~0.2s. Same spans, ~100x faster.
+FETCH_CHUNK = timedelta(days=1)
 
 _TOKEN_FIELDS = (
     "input_tokens",
@@ -107,7 +112,14 @@ class TokenUsageService:
             self.db.record_token_sync(attempted_at=attempted_at, error=error)
             return {"ok": False, "error": error, "spans": 0, "hours": 0}
         try:
-            spans = self.phoenix.fetch_llm_spans(start.isoformat(), now_utc.isoformat())
+            spans = []
+            cursor = start
+            while cursor < now_utc:
+                chunk_end = min(cursor + FETCH_CHUNK, now_utc)
+                spans.extend(
+                    self.phoenix.fetch_llm_spans(cursor.isoformat(), chunk_end.isoformat())
+                )
+                cursor = chunk_end
         except Exception as exc:  # noqa: BLE001 — an outage must not kill the job
             logger.warning("token usage sync failed: %s", exc)
             self.db.record_token_sync(attempted_at=attempted_at, error=str(exc))
