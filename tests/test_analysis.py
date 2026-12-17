@@ -375,10 +375,17 @@ def _seed_balance(db, now, spend_total):
     in a handful of 5-min slices, old enough that today has enough intervals."""
     # Snapshots live on the 5-minute poll grid (the analysis reconciles a burst
     # against the grid slot that closes its extent), so seed aligned slots.
-    now_utc = datetime.now(UTC).replace(tzinfo=UTC)
+    now_utc = now.astimezone(UTC)
     aligned = now_utc.replace(minute=now_utc.minute - now_utc.minute % 5, second=0,
                               microsecond=0)
+    # Keep the whole seeded block inside one local day (the analysis detects
+    # per day with a minimum interval count): if now-3h would cross midnight,
+    # seed yesterday afternoon instead, which is always a complete day in the
+    # lookback window.
+    day_start = aligned.replace(hour=0, minute=0, second=0, microsecond=0)
     start = aligned - timedelta(hours=3)
+    if start < day_start:
+        start = day_start - timedelta(hours=8)
     bal = 1000.0
     # several equal drops (normal) then one big drop (the spike)
     n_small = 12

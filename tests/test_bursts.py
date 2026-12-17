@@ -516,7 +516,12 @@ def test_analysis_detection_records_one_burst_for_adjacent_highs(tmp_path):
     # Seed on the 5-minute poll grid: a burst is reconciled against the grid
     # slot closing its extent.
     aligned = now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
+    # Keep the seeded block inside a single day; near UTC midnight, seed
+    # yesterday afternoon (a complete day inside the lookback window).
+    day_start = aligned.replace(hour=0, minute=0, second=0, microsecond=0)
     ts = aligned - timedelta(hours=3)
+    if ts < day_start:
+        ts = day_start - timedelta(hours=8)
     bal = 1000.0
     for drop in [2.0] * 12 + [20.0, 20.0]:
         bal -= drop
