@@ -208,14 +208,10 @@ test.describe("the drill-in", () => {
     await expect(strip).toContainText("Tokens · last 7 days");
     await expect(strip).toContainText("630 requests");
 
-    // Seven local days, newest first, today marked as still in progress.
-    const rows = page
-      .locator(".data-table-wrap")
-      .filter({ hasText: "day" })
-      .locator(".tbl-row");
-    await expect(rows).toHaveCount(7);
-    await expect(rows.first()).toContainText("2026-11-14");
-    await expect(rows.first()).toContainText("so far");
+    // Just the totals and the per-day chart — no per-day token table.
+    await expect(
+      page.locator(".data-table-wrap").filter({ hasText: "uncached in" }),
+    ).toHaveCount(0);
     // Exactly one hollow bar: today's partial total.
     const chart = page.locator(".bar-series").nth(3);
     await expect(chart.locator("rect.bar.projected")).toHaveCount(1);
