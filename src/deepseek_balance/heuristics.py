@@ -57,6 +57,9 @@ REASONS: dict[str, str] = {
     "cent_quantized": "Cent-quantized balance drop (measurement floor)",
     "over_attributed": "Over-attributed (traced cost exceeds the drop)",
     "unexplained_over_attribution": "Over-attributed — reconciliation unreliable",
+    "balance_exhausted_settled_after_topup": (
+        "Balance exhausted — settled after top-up (censored denominator)"
+    ),
     "settled_from_prior_burst": "Settled from prior burst (balance-snapshot lag)",
     "unexplained": "Could not attribute — investigate",
 }
@@ -76,6 +79,7 @@ SIGNATURES: frozenset[str] = frozenset(
         "peak_pricing",
         "high_activity_cached",
         "cent_quantized",
+        "balance_exhausted_settled_after_topup",
     }
 )
 
@@ -155,6 +159,16 @@ CENT_QUANTIZATION_MAX_GAP = 0.10
 # this share of the window's drop. Below both, it is rounding noise.
 PEAK_MIN_PREMIUM_USD = 0.01
 PEAK_MIN_PREMIUM_SHARE = 0.10
+# A balance at or below this is effectively exhausted (the DeepSeek meter is
+# cent-quantized, so "ran dry mid-burst" shows up at zero or a few cents).
+NEAR_ZERO_BALANCE_USD = 0.10
+# A positive balance jump at least this large inside a burst's settle window is
+# a top-up, not ordinary spend noise.
+TOPUP_MIN_USD = 1.0
+# Costs at or below this are sub-cent rounding dust (e.g. an embedding call at
+# 2.4e-07), not a pricing gap — and a model that carries a cost attribute at all
+# is priced, even when the value rounds to $0.00 at two decimals.
+PRICING_ZERO_EPSILON = 0.005
 
 
 def _explained_pct(reconciled_cost: float | None, window_spend: float) -> float | None:
@@ -250,9 +264,13 @@ def summarize(
     input_tokens = uncached = cache_read = output_tokens = total_tokens = 0.0
     cost_count = 0
     errors = 0
+    errors_402 = 0
+    insufficient_balance_errors = 0
     tool_calls = 0
     model_cost: Counter[str] = Counter()
     model_reqs: Counter[str] = Counter()
+    model_nonerror_reqs: Counter[str] = Counter()
+    model_cost_attr: Counter[str] = Counter()
     top1_cost = 0.0
     fallback_band = _fallback_band(window_start_utc, window_end_utc)
     # band -> pricing model -> [cache_hit, cache_miss, output] tokens.
@@ -285,8 +303,19 @@ def summarize(
                 model_cost[m["model"]] += m["cost"]
         if m["model"]:
             model_reqs[m["model"]] += 1
+            if not m["is_error"]:
+                model_nonerror_reqs[m["model"]] += 1
+                if m["cost"] is not None:
+                    model_cost_attr[m["model"]] += 1
         if m["is_error"]:
             errors += 1
+        if m.get("is_insufficient_balance"):
+            insufficient_balance_errors += 1
+        if str(m.get("error_code") or "").lower() in (
+            "402",
+            "insufficient_balance_error",
+        ) or m.get("is_insufficient_balance"):
+            errors_402 += 1
         if m["is_tool_call"]:
             tool_calls += 1
 
@@ -294,10 +323,11 @@ def summarize(
         # says "deepseek-v4-flash" is being priced on the wrong rate card. The
         # dollars are real (litellm.cost.total) but they sit outside the
         # token-derived reconciliation, so surface them explicitly rather than
-        # letting the model disappear into a $0.00 row.
+        # letting the model disappear into a $0.00 row. A failed span never
+        # succeeded or incurred a charge, so it cannot be a pricing mismatch.
         provider_model = m.get("provider_model")
         response_model = m.get("response_model")
-        if _model_name_differs(provider_model, response_model):
+        if not m["is_error"] and _model_name_differs(provider_model, response_model):
             key = ("provider_model_mismatch", _model_leaf(response_model) or "")
             gap = pricing_gaps.setdefault(
                 key,
@@ -323,12 +353,19 @@ def summarize(
 
     covered_cost = cost  # may be None if no span had a cost attribute
 
-    # A model with requests but no dollars, while the window *does* carry cost,
-    # is the other half of Defect 2: its spend is silently booked at $0.00 and
-    # it never enters the token reconciliation. Name it rather than dropping it.
+    # A model with successful requests and **no cost attribute at all**, while
+    # the window *does* carry cost, is booked at $0.00 and never enters the
+    # token reconciliation. Only actual absence of ``litellm.cost.total`` is a
+    # gap: a model whose spans carry a nonzero sub-cent total (e.g. embedding
+    # calls at 2.4e-07) is priced and merely rounds to $0.00 at two decimals,
+    # and failed (ERROR) spans cost nothing by definition.
     if covered_cost and covered_cost > 0:
-        for model, reqs in model_reqs.items():
-            if reqs and not model_cost.get(model):
+        for model, reqs in model_nonerror_reqs.items():
+            if (
+                reqs
+                and model_cost_attr.get(model, 0) == 0
+                and model_cost.get(model, 0.0) < PRICING_ZERO_EPSILON
+            ):
                 pricing_gaps.setdefault(
                     ("zero_cost_model", model),
                     {
@@ -434,6 +471,8 @@ def summarize(
         "total_tokens": total_tokens,
         "cache_hit_ratio": cache_hit_ratio,
         "error_count": errors,
+        "errors_402": errors_402,
+        "insufficient_balance_error_count": insufficient_balance_errors,
         "tool_call_count": tool_calls,
         "dominant_span_cost": top1_cost,
         "dominant_span_share": (top1_cost / covered_cost) if covered_cost else None,
@@ -675,6 +714,75 @@ def _over_attribution_verdict(signals: dict, evidence: dict, *, suppressed: str)
     )
 
 
+def _balance_exhausted_evidence(signals: dict) -> dict | None:
+    """Evidence that the denominator was censored by balance exhaustion.
+
+    A burst can empty the account mid-flight and then have a top-up land before
+    the remaining charges settle; the balance snapshots then no longer bound a
+    meaningful spend drop (the drop is clipped at zero and the jump is the
+    top-up). Provider-side 402 / ``insufficient_balance_error`` spans are the
+    independent witness. Returns the evidence block when this shape is present,
+    otherwise None.
+    """
+    ctx = signals.get("balance_context") or {}
+    errors_402 = int(signals.get("errors_402") or 0)
+    insufficient = int(signals.get("insufficient_balance_error_count") or 0)
+    topup_usd = float(ctx.get("topup_usd") or 0.0)
+    min_balance = ctx.get("min_balance")
+    near_zero = (
+        min_balance is not None and float(min_balance) <= NEAR_ZERO_BALANCE_USD
+    )
+    topup_detected = topup_usd >= TOPUP_MIN_USD
+    if not (errors_402 or insufficient or topup_detected or near_zero):
+        return None
+    return {
+        "errors_402": errors_402,
+        "insufficient_balance_error_count": insufficient,
+        "topup_usd": topup_usd if topup_detected else 0.0,
+        "min_balance": min_balance,
+        "near_zero": near_zero,
+        "balance_start": ctx.get("balance_start"),
+        "balance_end": ctx.get("balance_end"),
+        "closing_snapshot_missing": bool(ctx.get("closing_snapshot_missing")),
+    }
+
+
+def _balance_exhausted_verdict(
+    signals: dict, evidence: dict, cost: float | None
+) -> dict:
+    """The verdict for a censored denominator caused by exhaustion + top-up."""
+    n402 = max(evidence["errors_402"], evidence["insufficient_balance_error_count"])
+    parts: list[str] = []
+    if evidence["near_zero"]:
+        parts.append(
+            f"The account hit zero (balance ${_money(evidence['min_balance'])})."
+        )
+    if n402:
+        parts.append(
+            f"{n402} request(s) failed with provider 402 (insufficient balance)."
+        )
+    if evidence["topup_usd"]:
+        parts.append(
+            f"A ${_money(evidence['topup_usd'])} top-up landed inside the settle window."
+        )
+    if evidence["closing_snapshot_missing"]:
+        parts.append("The closing balance snapshot is missing.")
+    if not parts:
+        parts.append("The account ran out of balance mid-burst.")
+    summary = (
+        f"{' '.join(parts)} The balance drop is a censored denominator — the account "
+        "ran dry and was topped up before spend finished settling — so the ratio is "
+        "not a reconciliation failure."
+    )
+    if cost is not None:
+        summary += f" (Traced LLM cost was ${_money(cost)}.)"
+    return _mk(
+        "balance_exhausted_settled_after_topup",
+        investigate=True,
+        summary=summary,
+    )
+
+
 def _double_count_suspected(signals: dict) -> bool:
     """True when the raw tracer sum betrays duplicated spans.
 
@@ -702,6 +810,11 @@ def _demote_if_unreliable(
     decision: dict, signals: dict, over: dict | None
 ) -> dict:
     """Refuse a benign verdict when the window's reconciliation is unreliable."""
+    # Balance exhaustion is the more important, independently explained event:
+    # the ratio is censored, not over-attributed, so the PR #3 over-attribution
+    # veto must never mask this verdict.
+    if decision["reason"] == "balance_exhausted_settled_after_topup":
+        return decision
     if over is not None and not decision["investigate"] and not decision["actionable"]:
         # A benign (or otherwise "nothing to act on") verdict on a window whose
         # reconciliation is unreliable is exactly the mask this rule exists to
@@ -739,6 +852,13 @@ def _classify_raw(signals: dict) -> dict:
         return _mk("unexplained", investigate=True,
                    summary="No LLM spans were found in Phoenix for this window, yet spend "
                            "was recorded — trace coverage is missing or the cost is elsewhere.")
+
+    # Balance exhaustion + a top-up before spend settled is a censored
+    # denominator, not an over-attribution: name the 402s / top-up plainly and
+    # take precedence over the zero-drop and over-attribution rules.
+    exhaustion = _balance_exhausted_evidence(signals)
+    if exhaustion is not None:
+        return _balance_exhausted_verdict(signals, exhaustion, cost)
 
     # Traced cost can't account for the balance drop.
     if cost is None:
@@ -882,6 +1002,7 @@ def diagnose(
     member_slice_count: int = 1,
     lag_slices: int = 0,
     burst_spend: float | None = None,
+    balance_context: dict | None = None,
 ) -> dict:
     """Full diagnosis for a window: signals + classified reason.
 
@@ -907,6 +1028,8 @@ def diagnose(
         window_start_utc=window_start_utc,
         window_end_utc=window_end_utc,
     )
+    if balance_context is not None:
+        signals["balance_context"] = balance_context
     decision = classify(signals)
     # When peak pricing is not the headline reason it is still a fact about the
     # window, so it rides along in the summary text.
@@ -971,6 +1094,7 @@ def diagnose(
         "payload": {
             "signals": signals,
             "reconciliation_health": _over_attribution_evidence(signals),
+            "balance_exhaustion": _balance_exhausted_evidence(signals),
         },
     }
     return diag

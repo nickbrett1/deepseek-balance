@@ -970,6 +970,46 @@ class BalanceDB:
             ).fetchone()
         return dict(row) if row else None
 
+    def first_snapshot_after(self, slot_iso: str) -> dict | None:
+        """The earliest snapshot strictly after ``slot_iso`` on the poll grid.
+
+        Used when a burst's closing snapshot is missing: the denominator must
+        bracket the lag-widened fetch band rather than silently fall back to a
+        narrower slot, so widen forward to the next observable snapshot.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT ts, scheduled_ts, total_balance
+                FROM balance_snapshots
+                WHERE total_balance IS NOT NULL
+                  AND COALESCE(scheduled_ts, ts) > ?
+                ORDER BY COALESCE(scheduled_ts, ts) ASC, ts ASC LIMIT 1
+                """,
+                (slot_iso,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def snapshots_between_slots(self, start_iso: str, end_iso: str) -> list[dict]:
+        """Snapshots on the poll grid in ``[start_iso, end_iso]`` (oldest first).
+
+        Uses the scheduled grid slot when present (falling back to ``ts`` for
+        legacy rows), matching :meth:`snapshot_at` / analytics attribution.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT ts, scheduled_ts, total_balance
+                FROM balance_snapshots
+                WHERE total_balance IS NOT NULL
+                  AND COALESCE(scheduled_ts, ts) >= ?
+                  AND COALESCE(scheduled_ts, ts) <= ?
+                ORDER BY COALESCE(scheduled_ts, ts) ASC, ts ASC
+                """,
+                (start_iso, end_iso),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def history(self, since_iso: str, before_iso: str | None = None) -> list[dict]:
         """All available rows with `since_iso <= ts < before_iso`, oldest first.
 

@@ -15,6 +15,7 @@ a live Phoenix.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -109,6 +110,68 @@ def _span_start(span: dict) -> str | None:
     return None
 
 
+_INSUFFICIENT_BALANCE_RE = re.compile(r"insufficient[_\s-]*balance", re.IGNORECASE)
+_ERROR_CODE_PATHS = (
+    "error.code",
+    "error.status_code",
+    "exception.status_code",
+    "http.status_code",
+    "litellm.status_code",
+    "gen_ai.error.code",
+)
+
+
+def _as_error_code(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return str(int(value))
+    text = str(value).strip()
+    if not text:
+        return None
+    if _INSUFFICIENT_BALANCE_RE.search(text):
+        return "insufficient_balance_error"
+    return text
+
+
+def _error_details(span: dict) -> tuple[str | None, bool]:
+    """Extract a provider error code and whether the error is balance exhaustion.
+
+    LiteLLM records a failed DeepSeek call as an ERROR span whose attributes
+    carry the provider's error code (``402`` / ``insufficient_balance_error``)
+    and a message like ``DeepseekException - Insufficient Balance``. Neither
+    the code nor the message is in a single fixed field across versions, so
+    check the known code paths first, then scan the span's attribute values for
+    the unmistakable insufficient-balance phrase.
+    """
+    code: str | None = None
+    for path in _ERROR_CODE_PATHS:
+        code = _as_error_code(attr(span, path))
+        if code:
+            break
+    if code is None:
+        code = _as_error_code(span.get("error_code") or span.get("status_message"))
+
+    insufficient = bool(code and _INSUFFICIENT_BALANCE_RE.search(code))
+    if not insufficient:
+        candidates: list[Any] = []
+        for key in ("status_message", "message", "error"):
+            if key in span:
+                candidates.append(span.get(key))
+        candidates.extend((span.get("attributes") or {}).values())
+        for value in candidates:
+            if value is None:
+                continue
+            if _INSUFFICIENT_BALANCE_RE.search(str(value)):
+                insufficient = True
+                break
+    if code == "402":
+        insufficient = True
+    return code, insufficient
+
+
 def _conversation_id(span: dict) -> str | None:
     """A conversation/session key for the span, when the trace carries one.
 
@@ -179,6 +242,7 @@ def span_metrics(span: dict) -> dict:
     request_model = attr(span, "gen_ai.request.model")
     model = response_model or provider_model or request_model
     status = (span.get("status_code") or "").upper()
+    error_code, is_insufficient_balance = _error_details(span)
 
     return {
         "cost": cost,
@@ -197,6 +261,8 @@ def span_metrics(span: dict) -> dict:
         "provider_model": provider_model,
         "request_model": request_model,
         "status_code": status,
+        "error_code": error_code,
+        "is_insufficient_balance": is_insufficient_balance,
         "is_error": status == "ERROR",
     }
 
