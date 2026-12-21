@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from deepseek_balance import heuristics, mcp_server
-from deepseek_balance.analysis import AnalysisService
+from deepseek_balance.analysis import AnalysisService, ReconciliationNotReady
 from deepseek_balance.db import BalanceDB
 from deepseek_balance.heuristics import REASONS
 from deepseek_balance.phoenix import PhoenixClient, attr, span_metrics
@@ -395,6 +395,15 @@ def _seed_balance(db, now, spend_total):
     ts = start
     for drop in drops:
         bal -= drop
+        db.insert_snapshot(
+            ts=ts.isoformat(), currency="CNY", total_balance=bal,
+            granted_balance=bal, topped_up_balance=0.0,
+            is_available=True, http_status=200, raw="{}",
+        )
+        ts += timedelta(minutes=5)
+    # Keep polling after the spike so the lag-widened closing snapshot exists
+    # (analysis now defers rather than narrowing a burst denominator).
+    for _ in range(3):
         db.insert_snapshot(
             ts=ts.isoformat(), currency="CNY", total_balance=bal,
             granted_balance=bal, topped_up_balance=0.0,
@@ -964,6 +973,19 @@ def test_grown_burst_invalidates_its_stale_diagnosis(tmp_path):
     re-run rather than keeping a denominator for the old one-slice extent."""
     db = BalanceDB(str(tmp_path / "grow.db"))
     _seed_memo_row_snapshots(db, through="2026-11-07T15:30:00+00:00")
+    # Close the one-slice burst's lag-widened extent (15:30 + 5m = 15:35) so
+    # it has a valid 0.05 denominator rather than deferring.
+    db.insert_snapshot(
+        ts="2026-11-07T15:35:05+00:00",
+        scheduled_ts="2026-11-07T15:35:00+00:00",
+        currency="USD",
+        total_balance=15.62,
+        granted_balance=0.0,
+        topped_up_balance=15.62,
+        is_available=True,
+        http_status=200,
+        raw="{}",
+    )
     svc = AnalysisService(
         db, _FakePhoenix(_memo_row_spans()), lookback_days=1, attribution_lag_slices=1
     )
@@ -1292,3 +1314,228 @@ def test_provider_model_mismatch_alone_demotes_from_benign():
     assert diag["investigate"] is True
     assert "gemini/gemini-flash-latest" in diag["reason_label"]
     assert "1 request(s)" in diag["reason_label"]
+
+
+# --- 2026-12-19T19:20Z live row: missing snapshot + exhausted/top-up + 402s --
+
+_LIVE_START = "2026-12-19T19:20:00+00:00"
+_LIVE_END = "2026-12-19T19:25:00+00:00"
+
+
+def _insert_slot(db: BalanceDB, slot: str, balance: float) -> None:
+    db.insert_snapshot(
+        ts=slot.replace(":00+00:00", ":05+00:00"),
+        scheduled_ts=slot,
+        currency="USD",
+        total_balance=balance,
+        granted_balance=0.0,
+        topped_up_balance=balance,
+        is_available=True,
+        http_status=200,
+        raw="{}",
+    )
+
+
+def _live_402_span(start: str = "2026-12-19T19:25:40+00:00") -> dict:
+    """A failed DeepSeek call from the live row: ERROR, 402, no cost attr."""
+    span = _span(
+        "deepseek-v4-flash", input=0, output=0, cost=0.0, error=True, start=start
+    )
+    span["attributes"].pop("gen_ai.response.model", None)
+    span["attributes"].pop("litellm.cost.total", None)
+    span["attributes"]["litellm.provider_model"] = "deepseek/deepseek-v4-flash"
+    span["attributes"]["error.code"] = "insufficient_balance_error"
+    span["attributes"]["error.message"] = (
+        "litellm.APIError: DeepseekException - Insufficient Balance"
+    )
+    span["attributes"]["http.status_code"] = 402
+    return span
+
+
+def _live_embed_span(start: str = "2026-12-19T19:23:00+00:00") -> dict:
+    """cohere/embed-v5.0 carries a real sub-cent cost (2.4e-07), not a gap."""
+    return _span(
+        "cohere/embed-v5.0", input=100, output=0, cost=2.4e-07, start=start
+    )
+
+
+def _live_20x_flash_span() -> dict:
+    """The priced traffic: ~$0.2068 off-peak flash across the lag-widened band."""
+    return _span(
+        "deepseek-v4-flash",
+        input=4_080_000,
+        cached=3_100_000,
+        output=83_000,
+        cost=0.206760894,
+        start="2026-12-19T19:21:00+00:00",
+    )
+
+
+def _live_high_row() -> dict:
+    return {
+        "start_utc": _LIVE_START,
+        "end_utc": _LIVE_END,
+        "slice_minutes": 5,
+        "spend": 0.11,
+        "burst_id": _LIVE_START,
+        "member_slice_count": 1,
+        "lag_slices": 1,
+    }
+
+
+def test_missing_closing_snapshot_defers_instead_of_reporting_188pct(tmp_path):
+    """(a) The 19:30 closing snapshot is absent and no later one exists yet:
+    defer as not-ready rather than narrowing to the 0.11 member delta (188%)."""
+    db = BalanceDB(str(tmp_path / "missing-closing.db"))
+    _insert_slot(db, _LIVE_START, 0.20)
+    _insert_slot(db, _LIVE_END, 0.09)  # 19:30 missing; no snapshot after it
+    phoenix = _FakePhoenix(spans=[_live_20x_flash_span()])
+    svc = AnalysisService(
+        db, phoenix, lookback_days=1, attribution_lag_slices=1
+    )
+    with pytest.raises(ReconciliationNotReady):
+        svc._diagnose(_live_high_row())
+
+    db.record_high_interval(
+        start_utc=_LIVE_START, end_utc=_LIVE_END, slice_minutes=5, spend=0.11,
+        spike_threshold=0.02, median_interval=0.01, day="2026-12-19",
+        detected_at="2026-12-19T19:30:00+00:00", burst_id=_LIVE_START,
+        member_slice_count=1, lag_slices=1,
+    )
+    report = svc.run(now=datetime(2026, 12, 19, 20, 0, tzinfo=UTC))
+    assert report["diagnose_deferred"] >= 1
+    rows, _ = db.high_intervals_with_diagnostics(limit=10)
+    row = next(r for r in rows if r["start_utc"] == _LIVE_START)
+    assert row["diagnosis"] is None  # pending, not a bogus 188% verdict
+
+
+def test_balance_exhausted_topup_row_gets_censored_denominator_verdict(tmp_path):
+    """(b) Full live-row shape: 19:30 snapshot missing, 19:35 carries a +$20
+    top-up, 15 x 402 spans. Must name exhaustion/402/top-up, not 188%."""
+    db = BalanceDB(str(tmp_path / "live-row.db"))
+    for slot, bal in (
+        ("2026-12-19T19:10:00+00:00", 0.20),
+        ("2026-12-19T19:15:00+00:00", 0.20),
+        (_LIVE_START, 0.20),
+        (_LIVE_END, 0.09),
+        # 19:30 is the poller gap.
+        ("2026-12-19T19:35:00+00:00", 19.99),
+    ):
+        _insert_slot(db, slot, bal)
+
+    spans = (
+        [_live_20x_flash_span()]
+        + [_live_402_span() for _ in range(15)]
+        + [_live_embed_span() for _ in range(4)]
+    )
+    svc = AnalysisService(
+        db, _FakePhoenix(spans=spans), lookback_days=1, attribution_lag_slices=1
+    )
+    diag = svc._diagnose(_live_high_row())
+
+    assert diag["reason"] == "balance_exhausted_settled_after_topup"
+    assert diag["reason"] != "unexplained_over_attribution"
+    assert diag["investigate"] is True
+    assert diag["signature"] == "balance_exhausted_settled_after_topup"
+    # The widened (top-up) denominator is negative, so no % is reported — and
+    # in particular not 188%.
+    assert diag["window_drop"] < 0
+    assert diag["explained_cost_pct"] is None
+    assert "188" not in diag["summary"]
+
+    # The summary says plainly what happened.
+    summary = diag["summary"]
+    assert "hit zero" in summary
+    assert "15 request(s)" in summary
+    assert "402" in summary
+    assert "top-up" in summary
+    assert "censored denominator" in summary
+    assert "not a reconciliation failure" in summary
+    assert diag["error_count"] == 15
+    assert diag["payload"]["signals"]["errors_402"] == 15
+    assert diag["payload"]["signals"]["insufficient_balance_error_count"] == 15
+    exhaustion = diag["payload"]["balance_exhaustion"]
+    assert exhaustion["topup_usd"] == pytest.approx(19.90, abs=0.01)
+    assert exhaustion["min_balance"] == pytest.approx(0.09)
+    assert exhaustion["closing_snapshot_missing"] is True
+
+    # The payload records exactly which snapshots were used and the gap flag.
+    recon = diag["payload"]["reconciliation"]
+    assert recon["closing_snapshot_missing"] is True
+    assert recon["widened_closing"] is True
+    assert recon["requested_closing_slot"] == "2026-12-19T19:30:00+00:00"
+    assert recon["end_slot_used"] == "2026-12-19T19:35:00+00:00"
+    assert [s["slot"] for s in recon["snapshots_used"]] == [
+        "2026-12-19T19:20:00+00:00",
+        "2026-12-19T19:25:00+00:00",
+        "2026-12-19T19:35:00+00:00",
+    ]
+    assert diag["balance_end_ts"].startswith("2026-12-19T19:35")
+
+    # Defects 3 (embed sub-cent cost + 402 error spans) also stay clean here.
+    assert diag["pricing_gap"] is False
+    assert all(not m["pricing_gap"] for m in diag["top_models"])
+
+
+def test_balance_exhausted_takes_precedence_over_150pct_over_attribution():
+    """The PR #3 over-attribution veto must not mask the exhausted/top-up shape
+    even when the numeric ratio still lands at ~188%."""
+    spans = [_live_20x_flash_span()] + [_live_402_span() for _ in range(15)]
+    traced = _reconciled(spans, start=_LIVE_START, end=_LIVE_END)
+    diag = heuristics.diagnose(
+        spans,
+        window_spend=traced / 1.8796,
+        window_start_utc=_LIVE_START,
+        window_end_utc=_LIVE_END,
+        balance_context={
+            "balance_start": 0.20,
+            "balance_end": 19.99,
+            "min_balance": 0.09,
+            "topup_usd": 19.90,
+            "closing_snapshot_missing": True,
+        },
+    )
+    assert diag["explained_cost_pct"] == pytest.approx(187.96, abs=0.5)
+    assert diag["reason"] == "balance_exhausted_settled_after_topup"
+    assert diag["investigate"] is True
+    assert "402" in diag["summary"]
+    assert "top-up" in diag["summary"]
+
+
+def test_sub_cent_priced_embed_spans_produce_no_pricing_gap():
+    """(c) cohere/embed-v5.0 spans carry litellm.cost.total = 2.4e-07 each.
+    That is priced (just sub-cent), not a zero-cost pricing gap."""
+    spans = [
+        _span("deepseek-v4-flash", cost=0.01, input=1000) for _ in range(10)
+    ] + [_live_embed_span() for _ in range(4)]
+    signals = heuristics.summarize(
+        spans, window_spend=0.34,
+        window_start_utc=_LIVE_START, window_end_utc=_LIVE_END,
+    )
+    assert signals["pricing_gap"] is False
+    assert signals["pricing_gaps"] == []
+    embed = next(
+        m for m in signals["top_models"] if m["model"] == "cohere/embed-v5.0"
+    )
+    assert embed["pricing_gap"] is False
+
+
+def test_402_error_spans_produce_no_pricing_gap_or_provider_mismatch():
+    """(d) ERROR spans cost nothing and never succeeded, so they must not be
+    flagged as zero-cost models or provider/model mismatches."""
+    ok = [_span("deepseek-v4-flash", cost=0.01, input=1000) for _ in range(5)]
+    errors = []
+    for _ in range(15):
+        err = _live_402_span()
+        # Even with a genuinely different provider model and no cost attr.
+        err["attributes"]["litellm.provider_model"] = "gemini/gemini-flash-latest"
+        errors.append(err)
+    signals = heuristics.summarize(
+        ok + errors, window_spend=0.10,
+        window_start_utc=_LIVE_START, window_end_utc=_LIVE_END,
+    )
+    assert signals["pricing_gap"] is False
+    assert signals["pricing_gaps"] == []
+    assert signals["errors_402"] == 15
+    assert signals["insufficient_balance_error_count"] == 15
+    assert all(not m["pricing_gap"] for m in signals["top_models"])

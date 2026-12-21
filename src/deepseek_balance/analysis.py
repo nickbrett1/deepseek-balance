@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 import httpx
 
@@ -260,7 +261,7 @@ class AnalysisService:
 
     def _reconciliation_pair(
         self, high: dict, lag_seconds: float
-    ) -> tuple[float, dict, dict] | None:
+    ) -> dict | None:
         """The snapshot pair whose movement this burst's traced cost explains.
 
         The traced cost covers the lag-padded window, so the balance movement
@@ -268,46 +269,124 @@ class AnalysisService:
         snapshot opening the burst to the snapshot closing its **whole extent
         plus the settling lag** (``[burst_start, burst_end + lag]``).
 
-        The closing slot is ``burst_end + lag`` when that snapshot exists and
-        ``burst_end`` otherwise. The latter still spans the whole burst — the
-        settling lag only adds an idle tail — so it is a valid denominator;
-        what is *never* valid is a single member slice's delta next to a
-        multi-minute numerator. Using that was the defect: a 5-slice burst was
-        reconciled against its first 5-minute tick and a genuinely
-        100%-explained burst was reported at 679% / ``over_attributed``.
-
-        Returns ``(drop, start_row, end_row)`` or ``None`` when the burst's
-        opening or closing grid slot has no snapshot (the caller then defers
-        diagnosis rather than falling back to the member-slice delta).
+        If the closing slot (``burst_end + lag``) is missing from the balance
+        series, do **not** silently fall back to ``burst_end``: that narrows the
+        denominator while the numerator stays lag-widened, re-creating the
+        asymmetric 2026-11-07 defect. Instead widen forward to the next
+        observable snapshot that brackets the lag-widened band, recording the
+        gap and which snapshots were used; if no later snapshot exists yet,
+        return None so the caller defers diagnosis. A missing snapshot slot is
+        logged as a poller gap rather than absorbed into a bad ratio.
         """
         start = self.db.snapshot_at(high["start_utc"])
         if not start or start["total_balance"] is None:
             return None
-        for end_slot in (_shift(high["end_utc"], lag_seconds), high["end_utc"]):
-            end = self.db.snapshot_at(end_slot)
-            if end and end["total_balance"] is not None:
-                return (
-                    start["total_balance"] - end["total_balance"],
-                    start,
-                    end,
+        closing_slot = _shift(high["end_utc"], lag_seconds)
+        end = self.db.snapshot_at(closing_slot)
+        closing_snapshot_missing = end is None or end["total_balance"] is None
+        widened = False
+        end_slot_used = closing_slot
+        if closing_snapshot_missing:
+            end = self.db.first_snapshot_after(closing_slot)
+            if end is None or end["total_balance"] is None:
+                logger.warning(
+                    "poller gap: no balance snapshot at closing slot %s for burst "
+                    "%s → %s (and none after it yet); deferring diagnosis",
+                    closing_slot, high["start_utc"], high["end_utc"],
                 )
-        return None
+                return None
+            widened = True
+            end_slot_used = end.get("scheduled_ts") or end["ts"]
+            logger.warning(
+                "poller gap: balance snapshot missing at closing slot %s for burst "
+                "%s → %s; widening the denominator to %s",
+                closing_slot, high["start_utc"], high["end_utc"], end_slot_used,
+            )
 
-    def _attach_balance_pair(self, diag: dict, high: dict, lag_seconds: float) -> None:
+        rows = self.db.snapshots_between_slots(high["start_utc"], end_slot_used)
+        if not rows:
+            rows = [
+                {
+                    "ts": start["ts"],
+                    "scheduled_ts": start.get("scheduled_ts"),
+                    "total_balance": start["total_balance"],
+                },
+                {
+                    "ts": end["ts"],
+                    "scheduled_ts": end.get("scheduled_ts"),
+                    "total_balance": end["total_balance"],
+                },
+            ]
+        # Balance exhaustion (near-zero floor) and a top-up (large positive jump)
+        # are read from every snapshot inside the reconciliation span, not just
+        # its two endpoints, so a top-up that lands after the missing closing
+        # slot is still visible as evidence.
+        snapshots_used = [
+            {
+                "slot": r.get("scheduled_ts") or r["ts"],
+                "ts": r["ts"],
+                "balance": r["total_balance"],
+            }
+            for r in rows
+            if r.get("total_balance") is not None
+        ]
+        balances = [s["balance"] for s in snapshots_used]
+        min_balance = min(balances) if balances else start["total_balance"]
+        topup_usd = 0.0
+        for a, b in pairwise(balances):
+            topup_usd = max(topup_usd, b - a)
+
+        return {
+            "drop": start["total_balance"] - end["total_balance"],
+            "start": start,
+            "end": end,
+            "closing_slot": closing_slot,
+            "end_slot_used": end_slot_used,
+            "closing_snapshot_missing": closing_snapshot_missing,
+            "widened": widened,
+            "snapshots_used": snapshots_used,
+            "min_balance": min_balance,
+            "topup_usd": max(0.0, topup_usd),
+        }
+
+    def _attach_balance_pair(
+        self,
+        diag: dict,
+        high: dict,
+        lag_seconds: float,
+        pair: dict | None = None,
+    ) -> None:
         """Record the snapshot pair whose drop this window explains (T2).
 
         The pair is the *reconciliation* span — the burst's opening snapshot and
-        the snapshot one settling-lag after its close — so its delta is exactly
-        the ``window_drop`` the ratio divides into and the settlement lag is
-        visible in the row rather than inferable from a separate history call.
+        the snapshot one settling-lag after its close (widened forward when that
+        exact slot is missing) — so its delta is exactly the ``window_drop`` the
+        ratio divides into and the settlement lag is visible in the row rather
+        than inferable from a separate history call. The payload also records
+        which snapshots were used and whether the closing slot was missing.
         """
-        pair = self._reconciliation_pair(high, lag_seconds)
+        if pair is None:
+            pair = self._reconciliation_pair(high, lag_seconds)
         if pair is not None:
-            _, start, end = pair
+            start, end = pair["start"], pair["end"]
             diag["balance_start_ts"] = start["ts"]
             diag["balance_start"] = start["total_balance"]
             diag["balance_end_ts"] = end["ts"]
             diag["balance_end"] = end["total_balance"]
+            payload = diag.setdefault("payload", {})
+            payload["reconciliation"] = {
+                "balance_start_ts": start["ts"],
+                "balance_start": start["total_balance"],
+                "balance_end_ts": end["ts"],
+                "balance_end": end["total_balance"],
+                "requested_closing_slot": pair["closing_slot"],
+                "end_slot_used": pair["end_slot_used"],
+                "closing_snapshot_missing": pair["closing_snapshot_missing"],
+                "widened_closing": pair["widened"],
+                "snapshots_used": pair["snapshots_used"],
+                "min_balance": pair["min_balance"],
+                "topup_usd": pair["topup_usd"],
+            }
         else:
             # No reconciliation pair: fall back to the member-slice bracketing
             # snapshots so the row still carries a pair where one exists.
@@ -386,9 +465,10 @@ class AnalysisService:
         # by a single slice's delta.
         pair = self._reconciliation_pair(high, lag_seconds)
         if pair is None and self._is_burst_row(high):
+            closing_slot = _shift(high["end_utc"], lag_seconds)
             raise ReconciliationNotReady(
                 f"no balance snapshot closes burst {high['start_utc']} "
-                f"→ {high['end_utc']} yet"
+                f"→ {high['end_utc']} at/after {closing_slot} yet"
             )
         fetch_start = _shift(high["start_utc"], -lag_seconds)
         fetch_end = _shift(high["end_utc"], lag_seconds)
@@ -405,7 +485,18 @@ class AnalysisService:
         # A bare window (no burst identity) has no recorded extent to cover, so
         # its own member delta is the best denominator available; a recorded
         # burst always uses the snapshot pair above.
-        window_spend = pair[0] if pair is not None else member_spend
+        window_spend = pair["drop"] if pair is not None else member_spend
+        balance_context = None
+        if pair is not None:
+            balance_context = {
+                "balance_start": pair["start"]["total_balance"],
+                "balance_end": pair["end"]["total_balance"],
+                "min_balance": pair["min_balance"],
+                "topup_usd": pair["topup_usd"],
+                "closing_snapshot_missing": pair["closing_snapshot_missing"],
+                "closing_slot": pair["closing_slot"],
+                "end_slot_used": pair["end_slot_used"],
+            }
         diag = heuristics.diagnose(
             spans,
             window_spend=window_spend,
@@ -417,6 +508,7 @@ class AnalysisService:
             member_slice_count=high.get("member_slice_count") or 1,
             lag_slices=lag_slices,
             burst_spend=member_spend,
+            balance_context=balance_context,
         )
 
         # One-interval lookback: an empty window may be a lagged settlement of
@@ -451,7 +543,7 @@ class AnalysisService:
         diag["window_drop"] = window_spend
         diag["traced_cost"] = diag.get("reconciled_cost")
         diag["burst_spend"] = member_spend
-        self._attach_balance_pair(diag, high, lag_seconds)
+        self._attach_balance_pair(diag, high, lag_seconds, pair=pair)
         return diag
 
     def redo(self, *, now: datetime | None = None) -> dict:

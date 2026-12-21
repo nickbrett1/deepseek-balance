@@ -369,6 +369,7 @@ def test_analysis_widens_the_window_for_a_burst_lag(tmp_path):
     _seed_snapshots(db, {
         "2026-09-15T08:15:00+00:00": 10.0,
         "2026-09-15T08:25:00+00:00": 10.0 - 0.48,
+        "2026-09-15T08:30:00+00:00": 10.0 - 0.48,
     })
     diag = svc._diagnose(burst)
     assert diag is not None
@@ -525,6 +526,14 @@ def test_analysis_detection_records_one_burst_for_adjacent_highs(tmp_path):
     bal = 1000.0
     for drop in [2.0] * 12 + [20.0, 20.0]:
         bal -= drop
+        db.insert_snapshot(
+            ts=ts.isoformat(), currency="CNY", total_balance=bal,
+            granted_balance=bal, topped_up_balance=0.0, is_available=True,
+            http_status=200, raw="{}",
+        )
+        ts += timedelta(minutes=5)
+    # A trailing flat snapshot closes the burst's lag-widened extent.
+    for _ in range(3):
         db.insert_snapshot(
             ts=ts.isoformat(), currency="CNY", total_balance=bal,
             granted_balance=bal, topped_up_balance=0.0, is_available=True,
